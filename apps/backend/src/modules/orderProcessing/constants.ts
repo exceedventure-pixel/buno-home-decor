@@ -142,9 +142,10 @@ export const ALLOWED_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
   in_production:     ["ready_to_dispatch", "cancelled", "on_hold"],
   ready_to_dispatch: ["courier_booked", "dispatched", "cancelled", "on_hold"],
   courier_booked:    ["dispatched", "cancelled", "on_hold"],
-  // Once goods have physically left, the only ways out are delivery, return, or cancellation
-  // (which is an RTO — the goods come back but the courier still charged us).
-  dispatched:        ["delivered", "returned", "cancelled", "on_hold"],
+  // Once goods have physically left via courier, the ways out are delivery, return, or cancellation
+  // (RTO). If an order was marked Dispatched WITHOUT booking a courier (e.g. accidental bulk
+  // dispatch), `allowedTransitions` also allows reverting back to `confirmed` (`!hasCourier`).
+  dispatched:        ["delivered", "confirmed", "returned", "cancelled", "on_hold"],
   delivered:         ["returned", "refunded"],
   returned:          ["refunded"],
   on_hold:           ["confirmed", "in_production", "ready_to_dispatch", "cancelled"],
@@ -165,14 +166,32 @@ const PRODUCTION_ONLY_STATUSES: OrderStatus[] = [
   "ready_to_dispatch",
 ]
 
+export type TransitionOptions = {
+  /**
+   * Whether a courier parcel (consignment / tracking) has already been booked for this order.
+   * Dispatched orders with a courier booking cannot be reverted back to `confirmed`.
+   */
+  hasCourier?: boolean
+}
+
 /**
  * What THIS type of order may do next. Same guards as ALLOWED_TRANSITIONS, minus the production
  * stages for ready-stock. Confirmed → dispatched becomes valid for ready-stock, because there's
  * no production step in between.
+ *
+ * Reverting `dispatched` → `confirmed` is only offered when NO courier has been booked
+ * (`!opts?.hasCourier`), letting staff undo an accidental manual/bulk dispatch.
  */
-export function allowedTransitions(type: OrderType, from: OrderStatus): OrderStatus[] {
-  const base = ALLOWED_TRANSITIONS[from] ?? []
-  if (PRODUCTION_TYPES.includes(type)) return base
+export function allowedTransitions(
+  type: OrderType,
+  from: OrderStatus,
+  opts?: TransitionOptions
+): OrderStatus[] {
+  let base = ALLOWED_TRANSITIONS[from] ?? []
+  if (from === "dispatched" && opts?.hasCourier) {
+    base = base.filter((s) => s !== "confirmed")
+  }
+  if (PRODUCTION_TYPES.includes(type)) return [...base]
 
   // Ready-stock: drop the production stages, and let "confirmed" reach "dispatched" and
   // "courier_booked" directly (no production step in between).

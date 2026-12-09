@@ -50,7 +50,9 @@ export async function GET(req: AuthenticatedMedusaRequest, res: MedusaResponse) 
     // copy of the rules, free to drift from the ones the workflow actually enforces.
     orders: filtered.map((r) => ({
       ...r,
-      allowed_next: allowedTransitions(r.order_type, r.order_status),
+      allowed_next: allowedTransitions(r.order_type, r.order_status, {
+        hasCourier: Boolean(r.consignment_id || r.tracking),
+      }),
     })),
     counts,
     type_counts,

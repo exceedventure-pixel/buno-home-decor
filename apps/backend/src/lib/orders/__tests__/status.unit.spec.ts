@@ -142,6 +142,21 @@ describe("canTransition (ready_stock — no production stages)", () => {
     expect(canTransition("ready_stock", "dispatched", "delivered").ok).toBe(true)
     expect(canTransition("ready_stock", "dispatched", "cancelled").ok).toBe(true)
   })
+
+  it("lets an unbooked dispatched order revert to confirmed, and refuses if courier-booked", () => {
+    expect(canTransition("ready_stock", "dispatched", "confirmed", { hasCourier: false }).ok).toBe(
+      true
+    )
+    expect(canTransition("pre_order", "dispatched", "confirmed", { hasCourier: false }).ok).toBe(
+      true
+    )
+
+    const booked = canTransition("ready_stock", "dispatched", "confirmed", { hasCourier: true })
+    expect(booked.ok).toBe(false)
+    expect(booked.reason).toMatch(/booked with a courier/i)
+
+    expect(canTransition("ready_stock", "delivered", "confirmed").ok).toBe(false)
+  })
 })
 
 describe("issue → what happens to the goods", () => {

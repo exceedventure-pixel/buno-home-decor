@@ -25,3 +25,27 @@ describe("allowedTransitions — courier_booked availability", () => {
     expect(allowedTransitions("ready_stock", "confirmed")).not.toContain("in_production")
   })
 })
+
+describe("allowedTransitions — reverting unbooked dispatch to confirmed", () => {
+  it("allows reverting dispatched → confirmed when no courier is booked", () => {
+    expect(allowedTransitions("ready_stock", "dispatched", { hasCourier: false })).toContain(
+      "confirmed"
+    )
+    expect(allowedTransitions("pre_order", "dispatched", { hasCourier: false })).toContain(
+      "confirmed"
+    )
+    expect(allowedTransitions("custom", "dispatched")).toContain("confirmed")
+  })
+
+  it("blocks reverting dispatched → confirmed once a courier parcel is booked", () => {
+    expect(allowedTransitions("ready_stock", "dispatched", { hasCourier: true })).not.toContain(
+      "confirmed"
+    )
+    expect(allowedTransitions("pre_order", "dispatched", { hasCourier: true })).not.toContain(
+      "confirmed"
+    )
+    expect(allowedTransitions("custom", "dispatched", { hasCourier: true })).not.toContain(
+      "confirmed"
+    )
+  })
+})

@@ -96,6 +96,7 @@ export const ISSUE_STATUS_META: Record<IssueStatusKey, { label: string; color: C
  * ("Mark as delivered") instead of a location ("Move here"). Keyed by the TARGET status.
  */
 export const NEXT_ACTION_LABEL: Record<OrderStatusKey, string> = {
+  backorder:         "Move to backorders",
   new_order:         "Reopen",
   confirmed:         "Confirm order",
   in_production:     "Start production",
@@ -129,6 +130,23 @@ export const TRANSITION_EFFECT: Partial<Record<OrderStatusKey, string>> = {
   on_hold: "Pauses the order where it is. Nothing moves; it rejoins the line where it left off.",
   refunded:
     "Refunds everything still held — money goes back to the customer, stock is untouched. For a part-refund, use Refund on the order page instead.",
+}
+
+export const REVERT_TO_CONFIRMED_LABEL = "Revert to Confirmed"
+
+export const REVERT_TO_CONFIRMED_EFFECT =
+  "Cancels the dispatch fulfillment without cancelling the order: stock goes back on the shelf (still reserved for this customer), cost of goods reverses, and the order returns to Confirmed so you can book a courier."
+
+/** True when an order was marked Dispatched without booking a courier and can revert to Confirmed. */
+export function isUnbookedDispatched(
+  r: Pick<OrderRow, "order_status" | "consignment_id" | "tracking" | "allowed_next">
+): boolean {
+  return (
+    r.order_status === "dispatched" &&
+    !r.consignment_id &&
+    !r.tracking &&
+    r.allowed_next.includes("confirmed")
+  )
 }
 
 export type OrderItemSummary = {

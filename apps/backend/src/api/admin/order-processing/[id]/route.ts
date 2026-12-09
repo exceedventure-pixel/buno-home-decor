@@ -32,7 +32,9 @@ export async function GET(req: AuthenticatedMedusaRequest, res: MedusaResponse) 
     order: econ,
     // What this order may legally do next — type-aware, so a ready-stock order isn't offered
     // "in production" and a pre-order is.
-    allowed_next: allowedTransitions(econ.order_type, econ.order_status),
+    allowed_next: allowedTransitions(econ.order_type, econ.order_status, {
+      hasCourier: Boolean(econ.consignment_id || econ.tracking),
+    }),
     events,
   })
 }
@@ -150,6 +152,10 @@ export async function POST(req: AuthenticatedMedusaRequest, res: MedusaResponse)
   const [econ] = await computeOrderEconomics(req.scope, { order_id: orderId })
   res.json({
     order: econ,
-    allowed_next: econ ? allowedTransitions(econ.order_type, econ.order_status) : [],
+    allowed_next: econ
+      ? allowedTransitions(econ.order_type, econ.order_status, {
+          hasCourier: Boolean(econ.consignment_id || econ.tracking),
+        })
+      : [],
   })
 }

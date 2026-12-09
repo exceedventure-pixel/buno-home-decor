@@ -5,6 +5,7 @@ import {
   type OrderStatus,
   type OrderType,
   type StoredStage,
+  type TransitionOptions,
 } from "../../modules/orderProcessing/constants"
 
 /**
@@ -140,11 +141,20 @@ export type TransitionCheck = { ok: boolean; reason?: string }
 export function canTransition(
   type: OrderType,
   from: OrderStatus,
-  to: OrderStatus
+  to: OrderStatus,
+  opts?: TransitionOptions
 ): TransitionCheck {
   if (from === to) return { ok: false, reason: `The order is already ${to.replace(/_/g, " ")}.` }
 
-  const allowed = allowedTransitions(type, from)
+  if (from === "dispatched" && to === "confirmed" && opts?.hasCourier) {
+    return {
+      ok: false,
+      reason:
+        "This order is already booked with a courier, so dispatch cannot be reverted to Confirmed.",
+    }
+  }
+
+  const allowed = allowedTransitions(type, from, opts)
   if (!allowed.includes(to)) {
     return {
       ok: false,

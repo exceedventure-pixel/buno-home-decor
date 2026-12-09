@@ -26,8 +26,11 @@ import {
   ORDER_STATUS_META,
   ORDER_TYPE_META,
   PAYMENT_STATUS_META,
+  REVERT_TO_CONFIRMED_EFFECT,
+  REVERT_TO_CONFIRMED_LABEL,
   TRANSITION_EFFECT,
   isExceptionStatus,
+  isUnbookedDispatched,
   opApi,
   pipelineFor,
   type IssueStatusKey,
@@ -321,7 +324,20 @@ const OrderStatusPanel = ({ data: order }: DetailWidgetProps<HttpTypes.AdminOrde
   const sortByPipeline = (a: OrderStatusKey, b: OrderStatusKey) =>
     pipeline.indexOf(a) - pipeline.indexOf(b)
 
-  const forwardNext = next.filter((s) => !isExceptionStatus(s))
+  const currentPipelineIdx = pipeline.indexOf(o.order_status)
+  const canRevertToConfirmed = isUnbookedDispatched({
+    ...o,
+    allowed_next: next,
+  })
+
+  // Keep Next step strictly forward-moving (or rejoining from On Hold); reverting a non-courier
+  // dispatch back to Confirmed is a correction and lives under "Something went wrong?" below.
+  const forwardNext = next.filter(
+    (s) =>
+      !isExceptionStatus(s) &&
+      !(o.order_status === "dispatched" && s === "confirmed") &&
+      (currentPipelineIdx < 0 || pipeline.indexOf(s) > currentPipelineIdx)
+  )
   const hidden: OrderStatusKey[] = [
     ...(shipChooser ? SHIP_STATUSES : []),
     ...(isCourierOrder ? COURIER_AUTO_STATUSES : []),
@@ -538,12 +554,19 @@ const OrderStatusPanel = ({ data: order }: DetailWidgetProps<HttpTypes.AdminOrde
         </div>
       )}
 
-      {/* The exits. Not steps on the line, so they don't belong on the timeline. Rebook sits here
-          too — the courier failing to pick up or deliver is exactly a "something went wrong". */}
-      {(exceptionNext.length > 0 || canRebook) && (
+      {/* The exits. Not steps on the line, so they don't belong on the timeline. Rebook and
+          reverting an unbooked dispatch sit here too — both undo/recover when something went wrong. */}
+      {(exceptionNext.length > 0 || canRebook || canRevertToConfirmed) && (
         <div className="flex flex-col gap-y-2">
           <Label size="small">Something went wrong?</Label>
           <div className="flex flex-wrap gap-1.5">
+            {canRevertToConfirmed && (
+              <Tooltip content={REVERT_TO_CONFIRMED_EFFECT}>
+                <Button size="small" variant="secondary" onClick={() => setPending("confirmed")}>
+                  ↩ {REVERT_TO_CONFIRMED_LABEL}
+                </Button>
+              </Tooltip>
+            )}
             {canRebook && (
               <Tooltip content="The courier failed to collect or deliver. Cancels the old consignment where their API allows it and books a fresh parcel — the order stays where it is.">
                 <Button size="small" variant="secondary" onClick={() => setRebookOpen(true)}>
@@ -649,13 +672,17 @@ const OrderStatusPanel = ({ data: order }: DetailWidgetProps<HttpTypes.AdminOrde
             <Prompt.Title>
               {pending === "courier_booked"
                 ? `Send to ${activeCourier ? COURIER_NAMES[activeCourier.courier_id] : "courier"}?`
-                : `${pending ? NEXT_ACTION_LABEL[pending] : ""}?`}
+                : o.order_status === "dispatched" && pending === "confirmed"
+                  ? `${REVERT_TO_CONFIRMED_LABEL}?`
+                  : `${pending ? NEXT_ACTION_LABEL[pending] : ""}?`}
             </Prompt.Title>
             <Prompt.Description>
               {pending === "courier_booked"
                 ? `Books the parcel with ${activeCourier ? COURIER_NAMES[activeCourier.courier_id] : "your active courier"}. Stock does NOT move yet — the order dispatches automatically when the courier reports pickup.`
-                : (pending && TRANSITION_EFFECT[pending]) ??
-                  "Records the stage. Nothing moves in stock or cash."}
+                : o.order_status === "dispatched" && pending === "confirmed"
+                  ? REVERT_TO_CONFIRMED_EFFECT
+                  : (pending && TRANSITION_EFFECT[pending]) ??
+                    "Records the stage. Nothing moves in stock or cash."}
             </Prompt.Description>
           </Prompt.Header>
 
@@ -688,7 +715,11 @@ const OrderStatusPanel = ({ data: order }: DetailWidgetProps<HttpTypes.AdminOrde
                 })
               }
             >
-              {pending === "courier_booked" ? "Book courier" : "Confirm"}
+              {pending === "courier_booked"
+                ? "Book courier"
+                : o.order_status === "dispatched" && pending === "confirmed"
+                  ? REVERT_TO_CONFIRMED_LABEL
+                  : "Confirm"}
             </Prompt.Action>
           </Prompt.Footer>
         </Prompt.Content>

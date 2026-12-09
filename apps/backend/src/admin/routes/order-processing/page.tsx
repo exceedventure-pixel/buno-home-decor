@@ -30,7 +30,10 @@ import {
   ORDER_STATUS_ORDER,
   ORDER_TYPE_META,
   PAYMENT_STATUS_META,
+  REVERT_TO_CONFIRMED_EFFECT,
+  REVERT_TO_CONFIRMED_LABEL,
   TRANSITION_EFFECT,
+  isUnbookedDispatched,
   opApi,
   type OrderStatusKey,
 } from "../../lib/order-processing-api"
@@ -47,7 +50,10 @@ import {
 type TypeFilter = "production" | "ready_stock" | "all"
 
 /** The row + destination awaiting confirmation, so the Prompt can name both. */
-type PendingMove = { orderId: string; displayId: number; to: OrderStatusKey }
+type PendingMove = { orderId: string; displayId: number; to: OrderStatusKey; from?: OrderStatusKey }
+
+/** Bulk transition awaiting confirmation (supports full selection or a targeted subset). */
+type BulkMove = { to: OrderStatusKey; orderIds: string[]; isRevert?: boolean }
 
 /** The row whose courier fee is being set from the queue. */
 type FeeEdit = { orderId: string; displayId: number }
@@ -147,7 +153,7 @@ const OrderProcessingPage = () => {
 
   const [pending, setPending] = useState<PendingMove | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
-  const [bulkTo, setBulkTo] = useState<OrderStatusKey | null>(null)
+  const [bulkMove, setBulkMove] = useState<BulkMove | null>(null)
   const [noteEdit, setNoteEdit] = useState<NoteEdit | null>(null)
   const [noteDraft, setNoteDraft] = useState("")
   const [printing, setPrinting] = useState<string | null>(null)
@@ -265,22 +271,22 @@ const OrderProcessingPage = () => {
    * reported together rather than throwing on the first problem.
    */
   const bulk = useMutation({
-    mutationFn: async (to: OrderStatusKey) => {
-      const targetIds = Array.from(selected)
-      return opApi.bulkStatus(targetIds, to)
+    mutationFn: async (m: BulkMove) => {
+      return opApi.bulkStatus(m.orderIds, m.to)
     },
-    onMutate: async (to: OrderStatusKey) => {
+    onMutate: async (m: BulkMove) => {
+      const idSet = new Set(m.orderIds)
       await qc.cancelQueries({ queryKey: ["order-processing", "all"] })
       const prev = qc.getQueryData<{ orders: typeof rows; counts: any; type_counts: any; total: any; totals: any }>(["order-processing", "all"])
       if (prev) {
         qc.setQueryData(["order-processing", "all"], {
           ...prev,
           orders: prev.orders.map((r) =>
-            selected.has(r.order_id) ? { ...r, order_status: to } : r
+            idSet.has(r.order_id) ? { ...r, order_status: m.to } : r
           ),
         })
       }
-      setBulkTo(null)
+      setBulkMove(null)
       return { prev }
     },
     onSuccess: (data) => {
@@ -299,10 +305,10 @@ const OrderProcessingPage = () => {
       qc.invalidateQueries({ queryKey: ["orders"] })
       qc.invalidateQueries({ queryKey: ["accounting"] })
     },
-    onError: (e: Error, _to, ctx: any) => {
+    onError: (e: Error, _m, ctx: any) => {
       toast.error(e.message)
       if (ctx?.prev) qc.setQueryData(["order-processing", "all"], ctx.prev)
-      setBulkTo(null)
+      setBulkMove(null)
     },
   })
 
@@ -442,6 +448,16 @@ const OrderProcessingPage = () => {
     () => rows.filter((r) => selected.has(r.order_id)),
     [rows, selected]
   )
+  const unbookedDispatchedRows = useMemo(
+    () => rows.filter((r) => isUnbookedDispatched(r)),
+    [rows]
+  )
+  const revertableSelected = useMemo(
+    () => selectedRows.filter((r) => isUnbookedDispatched(r)),
+    [selectedRows]
+  )
+  const allSelectedDispatched =
+    selectedRows.length > 0 && selectedRows.every((r) => r.order_status === "dispatched")
   const bulkSteps = useMemo(() => {
     if (!selectedRows.length) return [] as OrderStatusKey[]
     const tally = new Map<OrderStatusKey, number>()
@@ -840,6 +856,45 @@ const OrderProcessingPage = () => {
           </div>
         )}
 
+        {/* Dispatched without courier banner — quick way to select or revert unbooked dispatched orders */}
+        {status === "dispatched" && unbookedDispatchedRows.length > 0 && (
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-50 dark:bg-amber-950/20 px-4 py-3 shadow-xs">
+            <div className="flex items-center gap-x-2.5">
+              <span className="text-base">↩</span>
+              <Text size="small" className="text-amber-950 dark:text-amber-200 font-medium">
+                <strong>{unbookedDispatchedRows.length} order(s)</strong> were dispatched without booking a courier. You can bring them back to <strong>Confirmed</strong> to book courier.
+              </Text>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <Button
+                size="small"
+                variant="secondary"
+                onClick={() =>
+                  setSelected(new Set(unbookedDispatchedRows.map((r) => r.order_id)))
+                }
+              >
+                Select unbooked ({unbookedDispatchedRows.length})
+              </Button>
+              <Tooltip content={REVERT_TO_CONFIRMED_EFFECT}>
+                <Button
+                  size="small"
+                  className="bg-amber-600 hover:bg-amber-700 text-white font-semibold shadow-sm"
+                  disabled={bulk.isPending}
+                  onClick={() =>
+                    setBulkMove({
+                      to: "confirmed",
+                      orderIds: unbookedDispatchedRows.map((r) => r.order_id),
+                      isRevert: true,
+                    })
+                  }
+                >
+                  ↩ {REVERT_TO_CONFIRMED_LABEL} ({unbookedDispatchedRows.length})
+                </Button>
+              </Tooltip>
+            </div>
+          </div>
+        )}
+
         {/* Bulk bar — only the steps every selected order can actually take. */}
         {selectedRows.length > 0 && (
           <div className="flex flex-wrap items-center gap-2 rounded-lg border border-ui-border-strong bg-ui-bg-subtle p-3">
@@ -861,6 +916,24 @@ const OrderProcessingPage = () => {
               >
                 ⚡ Allocate Selected ({selectedRows.filter((r) => r.can_allocate).length})
               </Button>
+            )}
+            {revertableSelected.length > 0 && !bulkSteps.includes("confirmed") && (
+              <Tooltip content={REVERT_TO_CONFIRMED_EFFECT}>
+                <Button
+                  size="small"
+                  className="bg-amber-600 hover:bg-amber-700 text-white font-semibold shadow-sm"
+                  onClick={() =>
+                    setBulkMove({
+                      to: "confirmed",
+                      orderIds: revertableSelected.map((r) => r.order_id),
+                      isRevert: true,
+                    })
+                  }
+                  disabled={bulk.isPending}
+                >
+                  ↩ Revert Unbooked to Confirmed ({revertableSelected.length})
+                </Button>
+              </Tooltip>
             )}
             <div className="ml-auto flex flex-wrap items-center gap-2">
               {/* PRINT ALL BUTTON — right beside the stage transition button */}
@@ -931,21 +1004,44 @@ const OrderProcessingPage = () => {
                   No step is available to all of these — they're at different stages.
                 </Text>
               ) : (
-                bulkSteps.map((s) => (
-                  <Tooltip
-                    key={s}
-                    content={`${TRANSITION_EFFECT[s] ?? ORDER_STATUS_META[s].label} Runs once per selected order.`}
-                  >
-                    <Button
-                      size="small"
-                      variant={s === "dispatched" ? "primary" : "secondary"}
-                      className={s === "dispatched" ? "bg-blue-600 hover:bg-blue-700 text-white font-semibold" : ""}
-                      onClick={() => setBulkTo(s)}
+                bulkSteps.map((s) => {
+                  const isRevertStep = s === "confirmed" && allSelectedDispatched
+                  return (
+                    <Tooltip
+                      key={s}
+                      content={`${
+                        isRevertStep
+                          ? REVERT_TO_CONFIRMED_EFFECT
+                          : TRANSITION_EFFECT[s] ?? ORDER_STATUS_META[s].label
+                      } Runs once per selected order.`}
                     >
-                      {s === "dispatched" ? `🚚 ${BULK_LABEL[s] ?? ORDER_STATUS_META[s].label}` : BULK_LABEL[s] ?? ORDER_STATUS_META[s].label}
-                    </Button>
-                  </Tooltip>
-                ))
+                      <Button
+                        size="small"
+                        variant={s === "dispatched" ? "primary" : "secondary"}
+                        className={
+                          s === "dispatched"
+                            ? "bg-blue-600 hover:bg-blue-700 text-white font-semibold"
+                            : isRevertStep
+                              ? "border-amber-400 text-amber-900 dark:text-amber-200 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/40 font-semibold"
+                              : ""
+                        }
+                        onClick={() =>
+                          setBulkMove({
+                            to: s,
+                            orderIds: selectedRows.map((r) => r.order_id),
+                            isRevert: isRevertStep,
+                          })
+                        }
+                      >
+                        {s === "dispatched"
+                          ? `🚚 ${BULK_LABEL[s] ?? ORDER_STATUS_META[s].label}`
+                          : isRevertStep
+                            ? `↩ ${REVERT_TO_CONFIRMED_LABEL}`
+                            : BULK_LABEL[s] ?? ORDER_STATUS_META[s].label}
+                      </Button>
+                    </Tooltip>
+                  )
+                })
               )}
             </div>
           </div>
@@ -1120,6 +1216,24 @@ const OrderProcessingPage = () => {
                             )}
                           </div>
                         )}
+                        {isUnbookedDispatched(r) && (
+                          <div className="flex items-center gap-x-2 pt-0.5 md:hidden" onClick={(e) => e.stopPropagation()}>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPending({
+                                  orderId: r.order_id,
+                                  displayId: r.display_id,
+                                  to: "confirmed",
+                                  from: r.order_status,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-semibold text-amber-800 dark:text-amber-200 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/50 rounded border border-amber-300 dark:border-amber-700 transition-colors cursor-pointer"
+                            >
+                              ↩ {REVERT_TO_CONFIRMED_LABEL}
+                            </button>
+                          </div>
+                        )}
                       </div>
                     </Table.Cell>
                     {/* Status is a dropdown, not a badge plus a separate "Move" menu: the thing you
@@ -1138,6 +1252,7 @@ const OrderProcessingPage = () => {
                                 orderId: r.order_id,
                                 displayId: r.display_id,
                                 to: v as OrderStatusKey,
+                                from: r.order_status,
                               })
                             }
                           >
@@ -1151,7 +1266,9 @@ const OrderProcessingPage = () => {
                               </Select.Item>
                               {r.allowed_next.map((s) => (
                                 <Select.Item key={s} value={s}>
-                                  {ORDER_STATUS_META[s].label}
+                                  {r.order_status === "dispatched" && s === "confirmed"
+                                    ? `↩ ${REVERT_TO_CONFIRMED_LABEL}`
+                                    : ORDER_STATUS_META[s].label}
                                 </Select.Item>
                               ))}
                             </Select.Content>
@@ -1235,6 +1352,27 @@ const OrderProcessingPage = () => {
                               </button>
                             </Tooltip>
                           )}
+                        </div>
+                      ) : isUnbookedDispatched(r) ? (
+                        <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                          <span className="text-[11px] text-ui-fg-muted">No courier</span>
+                          <Tooltip content={REVERT_TO_CONFIRMED_EFFECT}>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setPending({
+                                  orderId: r.order_id,
+                                  displayId: r.display_id,
+                                  to: "confirmed",
+                                  from: r.order_status,
+                                })
+                              }}
+                              className="text-[11px] text-amber-800 hover:text-amber-900 dark:text-amber-200 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-700 rounded px-2 py-0.5 font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              ↩ Revert to Confirmed
+                            </button>
+                          </Tooltip>
                         </div>
                       ) : (
                         <span className="text-ui-fg-muted text-xs">—</span>
@@ -1446,32 +1584,44 @@ const OrderProcessingPage = () => {
           <Prompt.Header>
             <Prompt.Title>
               {pending
-                ? `Move #${pending.displayId} to ${ORDER_STATUS_META[pending.to].label}?`
+                ? pending.from === "dispatched" && pending.to === "confirmed"
+                  ? `Revert #${pending.displayId} back to Confirmed?`
+                  : `Move #${pending.displayId} to ${ORDER_STATUS_META[pending.to].label}?`
                 : ""}
             </Prompt.Title>
             <Prompt.Description>
-              {(pending && TRANSITION_EFFECT[pending.to]) ??
-                "Records the stage. Nothing moves in stock or cash."}
+              {pending?.from === "dispatched" && pending?.to === "confirmed"
+                ? REVERT_TO_CONFIRMED_EFFECT
+                : (pending && TRANSITION_EFFECT[pending.to]) ??
+                  "Records the stage. Nothing moves in stock or cash."}
             </Prompt.Description>
           </Prompt.Header>
           <Prompt.Footer>
             <Prompt.Cancel>Cancel</Prompt.Cancel>
-            <Prompt.Action onClick={() => pending && move.mutate(pending)}>Confirm</Prompt.Action>
+            <Prompt.Action onClick={() => pending && move.mutate(pending)}>
+              {pending?.from === "dispatched" && pending?.to === "confirmed"
+                ? REVERT_TO_CONFIRMED_LABEL
+                : "Confirm"}
+            </Prompt.Action>
           </Prompt.Footer>
         </Prompt.Content>
       </Prompt>
 
       {/* Bulk confirm — names the count and spells out what the step actually does. */}
-      <Prompt open={!!bulkTo} onOpenChange={(v) => !v && setBulkTo(null)}>
+      <Prompt open={!!bulkMove} onOpenChange={(v) => !v && setBulkMove(null)}>
         <Prompt.Content>
           <Prompt.Header>
             <Prompt.Title>
-              {bulkTo
-                ? `${BULK_LABEL[bulkTo] ?? ORDER_STATUS_META[bulkTo].label} — ${selectedRows.length} order(s)?`
+              {bulkMove
+                ? bulkMove.isRevert
+                  ? `${REVERT_TO_CONFIRMED_LABEL} — ${bulkMove.orderIds.length} order(s)?`
+                  : `${BULK_LABEL[bulkMove.to] ?? ORDER_STATUS_META[bulkMove.to].label} — ${bulkMove.orderIds.length} order(s)?`
                 : ""}
             </Prompt.Title>
             <Prompt.Description>
-              {(bulkTo && TRANSITION_EFFECT[bulkTo]) ??
+              {(bulkMove?.isRevert
+                ? REVERT_TO_CONFIRMED_EFFECT
+                : bulkMove && TRANSITION_EFFECT[bulkMove.to]) ??
                 "Records the stage. Nothing moves in stock or cash."}{" "}
               This runs once per order; any that can't move are reported and the rest still go
               through.
@@ -1482,9 +1632,13 @@ const OrderProcessingPage = () => {
             <Button
               size="small"
               disabled={bulk.isPending}
-              onClick={() => bulkTo && bulk.mutate(bulkTo)}
+              onClick={() => bulkMove && bulk.mutate(bulkMove)}
             >
-              {bulk.isPending ? `Working… ` : `Move ${selectedRows.length}`}
+              {bulk.isPending
+                ? `Working… `
+                : bulkMove?.isRevert
+                  ? `Revert ${bulkMove.orderIds.length} to Confirmed`
+                  : `Move ${bulkMove?.orderIds.length ?? 0}`}
             </Button>
           </Prompt.Footer>
         </Prompt.Content>

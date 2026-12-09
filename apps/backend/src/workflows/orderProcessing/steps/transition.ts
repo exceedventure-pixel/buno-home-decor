@@ -1,10 +1,11 @@
 import {
+  cancelOrderFulfillmentWorkflow,
   cancelOrderWorkflow,
   createOrderFulfillmentWorkflow,
   markOrderFulfillmentAsDeliveredWorkflow,
 } from "@medusajs/core-flows"
 import type { MedusaContainer } from "@medusajs/framework/types"
-import { ContainerRegistrationKeys, MedusaError } from "@medusajs/framework/utils"
+import { ContainerRegistrationKeys, MedusaError, Modules } from "@medusajs/framework/utils"
 import { createStep, StepResponse } from "@medusajs/framework/workflows-sdk"
 
 import { requireSellableLocation } from "../../../lib/inventory/stock-location"
@@ -74,7 +75,10 @@ export const transitionOrderStep = createStep(
     }
 
     const from = econ.order_status
-    const check = canTransition(econ.order_type, from, input.to)
+    const hasCourier = Boolean(
+      wf.consignment_id || wf.tracking_id || econ.consignment_id || econ.tracking
+    )
+    const check = canTransition(econ.order_type, from, input.to, { hasCourier })
     if (!check.ok) {
       throw new MedusaError(MedusaError.Types.NOT_ALLOWED, check.reason!)
     }
@@ -82,6 +86,13 @@ export const transitionOrderStep = createStep(
     const prevStage: StoredStage = wf.stage
 
     /* ---------------------------------- the real work ---------------------------------- */
+
+    if (from === "dispatched" && input.to === "confirmed") {
+      // Undo an accidental / unbooked dispatch: cancel active fulfillments so stock returns to the
+      // shelf (with reservations re-held for this order), fulfilled_quantity resets to 0, and COGS
+      // reverses automatically. Only allowed when no courier consignment was booked.
+      await revertDispatchedToConfirmed(container, input.order_id)
+    }
 
     if (input.to === "courier_booked") {
       // Book the parcel with the active courier — no fulfilment, no stock movement. The tracking
@@ -252,6 +263,108 @@ async function markDelivered(container: MedusaContainer, orderId: string) {
     await markOrderFulfillmentAsDeliveredWorkflow(container).run({
       input: { orderId, fulfillmentId: f.id },
     })
+  }
+}
+
+/**
+ * Undo a non-courier dispatch and bring the order back to Confirmed.
+ *
+ * Because "Dispatched" is derived from Medusa's `fulfilled_quantity > 0`, writing `stage = "confirmed"`
+ * alone would do nothing — the derived status would immediately read Dispatched again. Cancelling
+ * each active fulfillment via Medusa's `cancelOrderFulfillmentWorkflow` reverses `fulfilled_quantity`
+ * back to 0, restores `stocked_quantity` on the shelf, and re-creates the line-item reservations so
+ * the stock remains held for this Confirmed order while FIFO COGS un-consumes automatically.
+ */
+async function revertDispatchedToConfirmed(
+  container: MedusaContainer,
+  orderId: string
+): Promise<void> {
+  const query = container.resolve(ContainerRegistrationKeys.QUERY)
+  const { data } = await query.graph({
+    entity: "order",
+    fields: [
+      "id",
+      "metadata",
+      "returns.id",
+      "returns.canceled_at",
+      "fulfillments.id",
+      "fulfillments.shipped_at",
+      "fulfillments.delivered_at",
+      "fulfillments.canceled_at",
+      "fulfillments.data",
+    ],
+    filters: { id: orderId },
+  })
+
+  const ord = data?.[0] as any
+  if (!ord) {
+    throw new MedusaError(MedusaError.Types.NOT_FOUND, `Order "${orderId}" not found.`)
+  }
+
+  const openReturns = ((ord.returns ?? []) as any[]).filter((r) => !r.canceled_at)
+  if (openReturns.length > 0) {
+    throw new MedusaError(
+      MedusaError.Types.NOT_ALLOWED,
+      "Cannot revert to Confirmed because a return has already been recorded on this order."
+    )
+  }
+
+  const active = ((ord.fulfillments ?? []) as any[]).filter((f) => !f.canceled_at)
+  if (!active.length) {
+    throw new MedusaError(
+      MedusaError.Types.NOT_ALLOWED,
+      "No active dispatch fulfillment found to revert on this order."
+    )
+  }
+
+  if (active.some((f) => f.delivered_at)) {
+    throw new MedusaError(
+      MedusaError.Types.NOT_ALLOWED,
+      "Cannot revert to Confirmed because a fulfillment on this order is already marked delivered."
+    )
+  }
+
+  if (active.some((f) => f.data?.consignment_id || f.data?.tracking_id)) {
+    throw new MedusaError(
+      MedusaError.Types.NOT_ALLOWED,
+      "This order is already booked with a courier, so dispatch cannot be reverted to Confirmed."
+    )
+  }
+
+  const fulfillmentModule: any = container.resolve(Modules.FULFILLMENT)
+  for (const f of active) {
+    // If someone marked the manual fulfillment shipped in Medusa's native card, clear shipped_at
+    // first so Medusa's cancelOrderFulfillmentWorkflow allows unwinding the fulfillment.
+    if (f.shipped_at) {
+      await fulfillmentModule.updateFulfillment(f.id, { shipped_at: null })
+    }
+    await cancelOrderFulfillmentWorkflow(container).run({
+      input: {
+        order_id: orderId,
+        fulfillment_id: f.id,
+        no_notification: true,
+      },
+    })
+  }
+
+  // Idempotent safety net: ensure stock-managed lines still hold their reservations.
+  await reserveOrderItems(container, orderId)
+
+  // If the order carried a lingering backorder flag from placement before it was fulfilled, clear
+  // it now that its stock is back on shelf and reserved, so it lands in Confirmed (not Backorders).
+  if (ord.metadata?.is_backorder) {
+    const orderSvc: any = container.resolve(Modules.ORDER)
+    await orderSvc.updateOrders([
+      {
+        id: orderId,
+        metadata: {
+          ...(ord.metadata ?? {}),
+          is_backorder: false,
+          backorder_shortages: null,
+          allocated_at: ord.metadata.allocated_at || new Date().toISOString(),
+        },
+      },
+    ])
   }
 }
 

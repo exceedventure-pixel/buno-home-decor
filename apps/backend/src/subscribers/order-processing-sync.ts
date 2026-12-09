@@ -23,8 +23,8 @@ import { clearFifoCostingCache } from "../lib/insights/fifo-costing"
 export default async function orderProcessingSync({
   event,
   container,
-}: SubscriberArgs<{ id: string }>) {
-  const orderId = event.data?.id
+}: SubscriberArgs<{ id?: string; order_id?: string }>) {
+  const orderId = event.data?.id ?? event.data?.order_id
   if (!orderId) return
 
   const svc: any = container.resolve(ORDER_PROCESSING_MODULE)
@@ -107,6 +107,7 @@ export const config: SubscriberConfig = {
   event: [
     "order.placed",
     "order.fulfillment_created",
+    "order.fulfillment_canceled",
     "order.return_received",
     "order.canceled",
   ],
