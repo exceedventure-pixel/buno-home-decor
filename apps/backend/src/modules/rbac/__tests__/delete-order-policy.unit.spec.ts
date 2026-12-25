@@ -1,5 +1,5 @@
 import { hasPermission } from "../permissions"
-import { resolvePermission } from "../policy"
+import { isAllowlisted, resolvePermission } from "../policy"
 
 /**
  * Erasing an order wipes it out of the books. The whole point of giving it its own high-risk
@@ -35,5 +35,41 @@ describe("delete-order permission", () => {
   it("still lets orders:manage do ordinary things", () => {
     expect(hasPermission(["orders:manage"], "orders", "write")).toBe(true)
     expect(hasPermission(["orders:manage"], "orders", "delete")).toBe(true)
+  })
+})
+
+describe("export & notification feed permissions", () => {
+  it("maps direct customer and product CSV exports to read permissions", () => {
+    expect(resolvePermission("/admin/exports/customers", "GET")).toEqual({
+      resource: "customers",
+      action: "read",
+    })
+    expect(resolvePermission("/admin/exports/products", "GET")).toEqual({
+      resource: "products",
+      action: "read",
+    })
+    expect(resolvePermission("/admin/exports/orders", "GET")).toEqual({
+      resource: "orders",
+      action: "read",
+    })
+  })
+
+  it("does not let an unknown export path fall through to a broader grant", () => {
+    expect(resolvePermission("/admin/exports/accounting", "GET")).toEqual({
+      resource: "exports",
+      action: "read",
+    })
+  })
+
+  it("treats core Medusa POST /admin/products/export as products:read", () => {
+    expect(resolvePermission("/admin/products/export", "POST")).toEqual({
+      resource: "products",
+      action: "read",
+    })
+  })
+
+  it("allowlists GET /admin/notifications so staff can download background exports", () => {
+    expect(isAllowlisted("/admin/notifications", "GET")).toBe(true)
+    expect(isAllowlisted("/admin/notifications", "POST")).toBe(false)
   })
 })

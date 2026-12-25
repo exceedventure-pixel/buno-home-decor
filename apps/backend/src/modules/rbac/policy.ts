@@ -110,6 +110,7 @@ const BOOT_GET_SEGMENTS = new Set<string>([
   "fulfillment-providers",
   "payment-providers",
   "notification-providers",
+  "notifications",
 ])
 
 function segments(path: string): string[] {
@@ -169,7 +170,20 @@ export function resolvePermission(
     return { resource: "accounting", action: actionForMethod(method) }
   }
 
+  // Direct CSV export endpoints (/admin/exports/customers, /admin/exports/products).
+  if (segment === "exports") {
+    const sub = parts[2] ?? ""
+    if (sub === "customers") return { resource: "customers", action: "read" }
+    if (sub === "products") return { resource: "products", action: "read" }
+    if (sub === "orders") return { resource: "orders", action: "read" }
+  }
+
   const resource = SEGMENT_ALIASES[segment] ?? segment.replace(/-/g, "_")
+
+  // Core Medusa export triggers (e.g. POST /admin/products/export) are read-only data exports.
+  if (/\/export(\/|$)/i.test(path) && actionForMethod(method) === "write") {
+    return { resource, action: "read" }
+  }
 
   // Refunds are high-risk on orders/payments.
   if (

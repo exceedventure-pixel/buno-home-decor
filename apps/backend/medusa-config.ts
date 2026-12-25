@@ -16,6 +16,22 @@ const hasS3 =
   Boolean(process.env.S3_SECRET_ACCESS_KEY) &&
   Boolean(process.env.S3_FILE_URL)
 
+// Public backend origin for local-disk file URLs (e.g. CSV exports when S3 is not configured),
+// so deployed servers without S3 don't emit broken http://localhost:9000/static/... download links.
+const publicBackendOrigin = (
+  process.env.BACKEND_URL ||
+  (process.env.ADMIN_CORS || "").split(",")[0] ||
+  ""
+)
+  .trim()
+  .replace(/\/+$/, "")
+const localStaticUrl =
+  publicBackendOrigin && /^https?:\/\//i.test(publicBackendOrigin)
+    ? publicBackendOrigin.endsWith("/static")
+      ? publicBackendOrigin
+      : `${publicBackendOrigin}/static`
+    : undefined
+
 // SSLCommerz — BD aggregator (cards, bKash, Nagad, Rocket, EMI)
 const hasSslcommerz =
   Boolean(process.env.SSLCOMMERZ_STORE_ID) &&
@@ -122,7 +138,24 @@ module.exports = defineConfig({
             },
           },
         ]
-      : []),
+      : localStaticUrl
+        ? [
+            {
+              resolve: "@medusajs/medusa/file",
+              options: {
+                providers: [
+                  {
+                    resolve: "@medusajs/medusa/file-local",
+                    id: "local",
+                    options: {
+                      backend_url: localStaticUrl,
+                    },
+                  },
+                ],
+              },
+            },
+          ]
+        : []),
     {
       resolve: "@medusajs/medusa/fulfillment",
       options: {
@@ -152,6 +185,14 @@ module.exports = defineConfig({
       resolve: "@medusajs/medusa/notification",
       options: {
         providers: [
+          // Required for Medusa's internal admin notification feed (product/order CSV exports,
+          // background job results). Overriding @medusajs/medusa/notification without registering
+          // a "feed" channel provider causes core export workflows to fail.
+          {
+            resolve: "@medusajs/medusa/notification-local",
+            id: "local",
+            options: { channels: ["feed"] },
+          },
           {
             resolve: "./src/modules/resend-notification",
             id: "resend",
